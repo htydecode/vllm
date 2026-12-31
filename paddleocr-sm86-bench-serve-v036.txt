@@ -1,0 +1,467 @@
+"""Official vLLM 0.36 bench serve A/B: synthetic image performance only, A10 TP1."""
+from __future__ import annotations
+import argparse
+import ast
+import base64
+import collections
+import contextlib
+import functools
+import hashlib
+import importlib.abc
+import importlib.machinery
+import importlib.metadata
+import importlib.util
+import io
+import itertools
+import json
+import math
+import os
+import queue
+import random
+import re
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+MODEL = "PaddleOCR-VL-1.8-0.9B"
+SEED = 20261210
+
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def save(p, x):
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(x, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def append(p, x):
+    with p.open("a", encoding="utf8") as f:
+        f.write(json.dumps(x, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def stat(v):
+    x = sorted(t for t in v if t is not None and math.isfinite(t))
+    if not x:
+        return None
+
+    def quant(q):
+        r = q * (len(x) - 1)
+        i = int(r)
+        return round(x[i] + (r - i) * (x[min(i + 1, len(x) - 1)] - x[i]), 6)
+
+    return {
+        "n": len(x),
+        "mean": round(statistics.mean(x), 6),
+        "p50": quant(0.5),
+        "p95": quant(0.95),
+        "p99": quant(0.99),
+    }
+
+
+def ratio(a, b):
+    return round(a / b, 6) if a is not None and b else None
+
+
+# Reuse the user's 03_bench_throughput.py sample generation and digest protocol.
+import mmap
+import copy
+SHAPES={'qkv':(2560,1024),'o':(1024,2048),'gate_up':(6144,1024),'down':(1024,3072)}
+BASE_SHA='0b7b826982861f87b93e644d647febc9a176c7d4'
+PATCH='diff --git a/tests/kernels/test_bf16_skinny_gemm.py b/tests/kernels/test_bf16_skinny_gemm.py\nindex 52eb985f..d0f496ae 100644\n--- a/tests/kernels/test_bf16_skinny_gemm.py\n+++ b/tests/kernels/test_bf16_skinny_gemm.py\n@@ -1290,6 +1290,216 @@ def test_skinny_gemm_plans_are_valid(\n         assert config.static_k >= 2 * k_tile\n \n \n+def test_sm86_eager_skips_skinny_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:\n+    from tests.config_utils import create_test_vllm_config\n+    from vllm.config import set_current_vllm_config\n+\n+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})\n+    monkeypatch.setattr(\n+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)\n+    )\n+    monkeypatch.setattr(\n+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True\n+    )\n+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")\n+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cpu")\n+    with set_current_vllm_config(config):\n+        maybe_use_skinny_gemm(layer)\n+    assert not getattr(layer, "use_skinny_gemm", False)\n+\n+\n+@pytest.mark.parametrize(\n+    "mode,sizes,width,enabled",\n+    [\n+        ("NONE", [], 1, False),\n+        ("PIECEWISE", [1, 4, 32], 1, False),\n+        ("FULL_DECODE_ONLY", [1, 2, 4], 1, False),\n+        ("FULL_DECODE_ONLY", [1, 4, 32], 1, True),\n+        ("FULL_AND_PIECEWISE", [1, 32], 2, False),\n+        ("FULL", [1, 32, 64], 2, True),\n+    ],\n+)\n+def test_sm86_decode_coverage(monkeypatch, mode, sizes, width, enabled):\n+    import vllm.config as config\n+    from vllm.model_executor.layers import utils\n+\n+    cfg = SimpleNamespace(\n+        scheduler_config=SimpleNamespace(max_num_seqs=32),\n+        uniform_decode_query_len=width,\n+        compilation_config=SimpleNamespace(\n+            cudagraph_mode=config.CUDAGraphMode[mode],\n+            cudagraph_capture_sizes=sizes,\n+        ),\n+    )\n+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)\n+    monkeypatch.setattr(\n+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)\n+    )\n+    monkeypatch.setattr(\n+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True\n+    )\n+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")\n+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cpu")\n+    maybe_use_skinny_gemm(layer)\n+    assert getattr(layer, "use_skinny_gemm", False) == enabled\n+    if not enabled and torch.cuda.is_available():\n+        layer.cuda()\n+\n+        def run(x):\n+            return utils.cuda_unquantized_gemm(layer, x, layer.weight)\n+\n+        x = torch.randn(8, 1024, device="cuda", dtype=torch.bfloat16)\n+        trace = torch._dynamo.explain(run)(x)\n+        assert trace.graph_count == 1 and trace.graph_break_count == 0\n+        assert not any(\n+            "cuda_skinny_unquantized_gemm" in str(node.target)\n+            for node in trace.graphs[0].graph.nodes\n+        )\n+\n+\n+def test_sm86_unplanned_rows_skip_capture_check(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    """Unplanned rows short-circuit before touching CUDA stream capture state."""\n+    monkeypatch.setattr(\n+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)\n+    )\n+    monkeypatch.setattr(\n+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True\n+    )\n+    capture_calls = 0\n+\n+    def fake_capturing() -> bool:\n+        nonlocal capture_calls\n+        capture_calls += 1\n+        return False\n+\n+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)\n+    assert skinny_plans.get_skinny_gemm_config(2560, 1024, 64) is None\n+    assert skinny_plans.get_skinny_gemm_config(2560, 1024, 16) is None\n+    assert skinny_plans.get_skinny_gemm_config(1024, 3072, 8) is None\n+    assert capture_calls == 0\n+\n+    # Planned row checks stream capture and falls back when not capturing.\n+    assert skinny_plans.get_skinny_gemm_config(2560, 1024, 4) is None\n+    assert capture_calls == 1\n+\n+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)\n+    assert (\n+        skinny_plans.get_skinny_gemm_config(2560, 1024, 4)\n+        is skinny_plans.SM86_SKINNY_GEMM_PLANS[(2560, 1024)][4]\n+    )\n+\n+    # Non-SM86 capabilities do not query stream capture and preserve existing lookup.\n+    monkeypatch.setattr(\n+        skinny_plans.current_platform, "get_device_capability", lambda: (12, 1)\n+    )\n+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)\n+    capture_calls = 0\n+    assert (\n+        skinny_plans.get_skinny_gemm_config(4096, 1024, 1)\n+        is skinny_plans.SM121_SKINNY_GEMM_PLANS[(4096, 1024)][1]\n+    )\n+    assert skinny_plans.get_skinny_gemm_config(4096, 1024, 32) is None\n+    assert capture_calls == 0\n+\n+\n+def test_layers_utils_no_circular_import() -> None:\n+    """Importing layers.utils and kernels.linear in either order must succeed."""\n+    import subprocess\n+    import sys\n+\n+    for stmt in (\n+        "import vllm.model_executor.layers.utils",\n+        (\n+            "import vllm.model_executor.kernels.linear; "\n+            "import vllm.model_executor.layers.utils"\n+        ),\n+    ):\n+        subprocess.run([sys.executable, "-c", stmt], check=True)\n+\n+\n+def test_sm86_outer_dispatch_and_compile_fullgraph() -> None:\n+    """Outer cuda_unquantized_gemm traces cleanly with fullgraph=True and dynamic M."""\n+    if not torch.cuda.is_available():\n+        pytest.skip("CUDA is required")\n+    from vllm.model_executor.layers import utils as layer_utils\n+\n+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cuda")\n+    layer.use_skinny_gemm = True\n+    x_small = torch.randn(4, 1024, dtype=torch.bfloat16, device="cuda")\n+    x_large = torch.randn(16, 1024, dtype=torch.bfloat16, device="cuda")\n+\n+    # Eager outer dispatch path matches F.linear on both planned and unplanned M.\n+    for x in (x_small, x_large):\n+        expected = torch.nn.functional.linear(x, layer.weight)\n+        out = layer_utils.cuda_unquantized_gemm(layer, x, layer.weight)\n+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)\n+\n+    # Compiled fullgraph traces with zero graph breaks across dynamic M.\n+    def run(inp: torch.Tensor) -> torch.Tensor:\n+        return layer_utils.cuda_unquantized_gemm(layer, inp, layer.weight)\n+\n+    explained = torch._dynamo.explain(run)(x_small)\n+    assert explained.graph_break_count == 0\n+    assert any(\n+        "cuda_skinny_unquantized_gemm" in str(n.target)\n+        for g in explained.graphs\n+        for n in g.graph.nodes\n+    )\n+\n+    compiled = torch.compile(run, fullgraph=True, dynamic=True)\n+    for x in (x_small, x_large):\n+        expected = torch.nn.functional.linear(x, layer.weight)\n+        out_c = compiled(x)\n+        torch.testing.assert_close(out_c, expected, atol=2e-2, rtol=2e-2)\n+\n+\n+@pytest.mark.parametrize(\n+    "n,k",\n+    [(2560, 1024), (6144, 1024), (1024, 2048), (1024, 3072)],\n+)\n+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 9, 12, 16])\n+def test_sm86_skinny_gemm_dispatch(n: int, k: int, m: int) -> None:\n+    """SM86 uses CuTe only during capture for planned rows via outer dispatch."""\n+    _require_capability_and_cute((8, 6))\n+    from vllm.model_executor.layers.utils import cuda_unquantized_gemm\n+\n+    plan = skinny_plans.SM86_SKINNY_GEMM_PLANS[n, k]\n+    in_plan = m in plan\n+    gen = torch.Generator(device="cuda").manual_seed(42)\n+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda", generator=gen)\n+    layer = nn.Linear(k, n, bias=False, dtype=torch.bfloat16, device="cuda")\n+    with torch.no_grad():\n+        layer.weight.copy_(\n+            torch.randn(n, k, dtype=torch.bfloat16, device="cuda", generator=gen)\n+        )\n+    layer.use_skinny_gemm = True\n+    expected = torch.nn.functional.linear(x, layer.weight)\n+    assert skinny_plans.get_skinny_gemm_config(n, k, m) is None\n+    torch.testing.assert_close(\n+        cuda_unquantized_gemm(layer, x, layer.weight), expected, atol=0, rtol=0\n+    )\n+    if in_plan:\n+        reference = skinny_plans.shape_dynamic_skinny_gemm(x, layer.weight, plan[m])\n+    graph = torch.cuda.CUDAGraph()\n+    with torch.cuda.graph(graph):\n+        expected_cfg = plan[m] if in_plan else None\n+        assert skinny_plans.get_skinny_gemm_config(n, k, m) is expected_cfg\n+        actual = cuda_unquantized_gemm(layer, x, layer.weight)\n+    graph.replay()\n+    torch.testing.assert_close(\n+        cuda_unquantized_gemm(layer, x, layer.weight), expected, atol=0, rtol=0\n+    )\n+    if not in_plan:\n+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)\n+    else:\n+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)\n+        error = torch.linalg.vector_norm(actual.float() - expected.float(), dim=1)\n+        norm = torch.linalg.vector_norm(expected.float(), dim=1)\n+        assert torch.all(error < 0.01 * norm)\n+\n+\n @pytest.mark.parametrize(\n     "dtype,bias,k,ndim,batch_invariant,expected",\n     [\ndiff --git a/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm_plans.py b/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm_plans.py\nindex 71f9e32a..8ed80f7b 100644\n--- a/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm_plans.py\n+++ b/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm_plans.py\n@@ -8,6 +8,8 @@ count; other token counts use `F.linear`. Entries are kept only where the\n skinny GEMM beats cuBLAS by more than 5% under CUDA graph replay.\n """\n \n+import torch\n+\n from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (\n     SkinnyGemmConfig,\n     shape_dynamic_skinny_gemm,\n@@ -557,9 +559,48 @@ SM90_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {\n     },\n }\n \n+# A10 (SM86), measured on PaddleOCR-VL-1.8 decoder at TP=1.\n+# Each entry beats cuBLAS by > 5% under CUDA graph replay.\n+SM86_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {\n+    # PaddleOCR-VL-1.8 TP=1 QKV projection.\n+    (2560, 1024): {\n+        1: SkinnyGemmConfig(1, 64, 2, vector_width=4, static_k=1024),\n+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, static_k=1024),\n+        4: SkinnyGemmConfig(4, 64, 2, vector_width=4, static_k=1024),\n+        6: SkinnyGemmConfig(6, 32, 4, static_k=1024),\n+        8: SkinnyGemmConfig(8, 32, 2, static_k=1024),\n+    },\n+    # PaddleOCR-VL-1.8 / Qwen3-0.6B TP=1 fused gate/up projection.\n+    (6144, 1024): {\n+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=4, static_k=1024),\n+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=4, vector_width=4, static_k=1024),\n+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=4, vector_width=4, static_k=1024),\n+        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=4, static_k=1024),\n+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=4, static_k=1024),\n+        9: SkinnyGemmConfig(9, 32, 2, k_unroll=2, vector_width=4, static_k=1024),\n+        12: SkinnyGemmConfig(12, 32, 2, static_k=1024),\n+    },\n+    # PaddleOCR-VL-1.8 TP=1 attention output projection.\n+    (1024, 2048): {\n+        1: SkinnyGemmConfig(1, 128, 1, static_k=2048),\n+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2048),\n+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, static_k=2048),\n+        6: SkinnyGemmConfig(6, 32, 2, k_unroll=2, static_k=2048),\n+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, static_k=2048),\n+    },\n+    # PaddleOCR-VL-1.8 / Qwen3-0.6B TP=1 MLP down projection.\n+    (1024, 3072): {\n+        1: SkinnyGemmConfig(1, 128, 1, static_k=3072),\n+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, static_k=3072),\n+        4: SkinnyGemmConfig(4, 128, 2, static_k=3072),\n+        6: SkinnyGemmConfig(6, 128, 2, static_k=3072),\n+    },\n+}\n+\n SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[\n     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]\n ] = {\n+    (8, 6): SM86_SKINNY_GEMM_PLANS,\n     (9, 0): SM90_SKINNY_GEMM_PLANS,\n     (10, 0): SM100_SKINNY_GEMM_PLANS,\n     # B300: every entry also beats cuBLAS by at least 10% on SM103.\n@@ -567,12 +608,70 @@ SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[\n     (12, 1): SM121_SKINNY_GEMM_PLANS,\n }\n \n+_MAX_PLANNED_TOKENS: int = max(\n+    m\n+    for plans in SKINNY_GEMM_PLANS_BY_CAPABILITY.values()\n+    for plan in plans.values()\n+    for m in plan\n+)\n+\n \n def get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:\n-    """Return the token-count plan for an `(N, K)` weight on this device."""\n+    """Return the token-count plan for an `(N, K)` weight on this device.\n+\n+    Used at layer selection and warmup time. On SM86, layers skip the skinny\n+    GEMM path when CUDA graphs are disabled because only graph capture\n+    amortizes SM86 launch overhead.\n+    """\n     plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(\n         current_platform.get_device_capability()\n     )\n-    if plans is None or not shape_dynamic_skinny_gemm.is_available():\n+    if plans is None:\n+        return None\n+    plan = plans.get((n, k))\n+    if plan is None:\n+        return None\n+    if plans is SM86_SKINNY_GEMM_PLANS:\n+        from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none\n+\n+        config = get_current_vllm_config_or_none()\n+        # A compiled graph can also run without CUDA graph replay. For\n+        # partial decode coverage, keep native linear in the traced graph\n+        # instead of paying one custom-op fallback per projection on misses.\n+        if config is None:\n+            return None\n+        compilation = config.compilation_config\n+        sizes = compilation.cudagraph_capture_sizes or ()\n+        decode_tokens = (\n+            config.scheduler_config.max_num_seqs * config.uniform_decode_query_len\n+        )\n+        if (\n+            compilation.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL\n+            or max(sizes, default=0) < decode_tokens\n+        ):\n+            return None\n+    return plan if shape_dynamic_skinny_gemm.is_available() else None\n+\n+\n+def get_skinny_gemm_config(n: int, k: int, m: int) -> SkinnyGemmConfig | None:\n+    """Return the execution config for `(M, K) @ (N, K).T`, or None to fall back.\n+\n+    Short-circuits unplanned token counts before checking CUDA stream capture so\n+    prefill and large-batch calls avoid unnecessary stream queries on SM86.\n+    """\n+    if m > _MAX_PLANNED_TOKENS:\n+        return None\n+    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(\n+        current_platform.get_device_capability()\n+    )\n+    if plans is None:\n+        return None\n+    plan = plans.get((n, k))\n+    if plan is None:\n+        return None\n+    config = plan.get(m)\n+    if config is None:\n+        return None\n+    if plans is SM86_SKINNY_GEMM_PLANS and not torch.cuda.is_current_stream_capturing():\n         return None\n-    return plans.get((n, k))\n+    return config if shape_dynamic_skinny_gemm.is_available() else None\ndiff --git a/vllm/model_executor/layers/utils.py b/vllm/model_executor/layers/utils.py\nindex 3e48958d..51d66a0b 100644\n--- a/vllm/model_executor/layers/utils.py\n+++ b/vllm/model_executor/layers/utils.py\n@@ -643,19 +643,32 @@ direct_register_custom_op(\n )\n \n \n-def cuda_skinny_unquantized_gemm_impl(\n-    x: torch.Tensor, weight: torch.Tensor\n-) -> torch.Tensor:\n+@functools.cache\n+def _skinny_gemm_helpers():\n+    # Lazy import avoids a circular import via kernels/linear/__init__.py ->\n+    # kernels/linear/int8/cpu.py -> layers/utils.py while caching lookup once.\n     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (\n         row_stride_ok,\n         shape_dynamic_skinny_gemm,\n     )\n     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (\n+        get_skinny_gemm_config,\n+        get_skinny_gemm_plan,\n+    )\n+\n+    return (\n+        get_skinny_gemm_config,\n         get_skinny_gemm_plan,\n+        row_stride_ok,\n+        shape_dynamic_skinny_gemm,\n     )\n \n-    plan = get_skinny_gemm_plan(weight.shape[0], weight.shape[1])\n-    config = None if plan is None else plan.get(x.shape[0])\n+\n+def cuda_skinny_unquantized_gemm_impl(\n+    x: torch.Tensor, weight: torch.Tensor\n+) -> torch.Tensor:\n+    get_config, _, row_stride_ok, shape_dynamic_skinny_gemm = _skinny_gemm_helpers()\n+    config = get_config(weight.shape[0], weight.shape[1], x.shape[0])\n     if (\n         config is not None\n         and x.dtype == torch.bfloat16\n@@ -678,14 +691,14 @@ direct_register_custom_op(\n     op_func=cuda_skinny_unquantized_gemm_impl,\n     fake_impl=cuda_skinny_unquantized_gemm_fake,\n )\n+_cuda_skinny_unquantized_gemm_op = eager_bypass_custom_op(\n+    "cuda_skinny_unquantized_gemm", cuda_skinny_unquantized_gemm_impl\n+)\n \n \n def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:\n     """Mark `layer` for the skinny GEMM if its weight shape has a plan."""\n-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (\n-        get_skinny_gemm_plan,\n-    )\n-\n+    _, get_plan, _, _ = _skinny_gemm_helpers()\n     weight = layer.weight\n     if weight.ndim != 2:\n         return\n@@ -694,7 +707,7 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:\n         not envs.VLLM_BATCH_INVARIANT\n         and weight.dtype == torch.bfloat16\n         and getattr(layer, "bias", None) is None\n-        and get_skinny_gemm_plan(*weight.shape) is not None\n+        and get_plan(*weight.shape) is not None\n     ):\n         layer.use_skinny_gemm = True\n \n@@ -706,14 +719,16 @@ def cuda_unquantized_gemm(\n     bias: torch.Tensor | None = None,\n ) -> torch.Tensor:\n     # The op picks the config from the token count at runtime, so the choice\n-    # stays out of the compiled graph.\n+    # stays out of the compiled graph. Outside compilation, bypass the custom\n+    # op dispatcher directly.\n     if (\n         bias is None\n         and getattr(layer, "use_skinny_gemm", False)\n         and x.is_cuda\n         and x.dim() == 2\n+        and x.dtype == torch.bfloat16\n     ):\n-        return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)\n+        return _cuda_skinny_unquantized_gemm_op(x, weight)\n     return torch.nn.functional.linear(x, weight, bias)\n \n \n'
+BLOCK='# A10 (SM86), measured on PaddleOCR-VL-1.8 decoder at TP=1.\n# Each entry beats cuBLAS by > 5% under CUDA graph replay.\nSM86_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {\n    # PaddleOCR-VL-1.8 TP=1 QKV projection.\n    (2560, 1024): {\n        1: SkinnyGemmConfig(1, 64, 2, vector_width=4, static_k=1024),\n        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, static_k=1024),\n        4: SkinnyGemmConfig(4, 64, 2, vector_width=4, static_k=1024),\n        6: SkinnyGemmConfig(6, 32, 4, static_k=1024),\n        8: SkinnyGemmConfig(8, 32, 2, static_k=1024),\n    },\n    # PaddleOCR-VL-1.8 / Qwen3-0.6B TP=1 fused gate/up projection.\n    (6144, 1024): {\n        1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=4, static_k=1024),\n        2: SkinnyGemmConfig(2, 32, 1, k_unroll=4, vector_width=4, static_k=1024),\n        4: SkinnyGemmConfig(4, 32, 1, k_unroll=4, vector_width=4, static_k=1024),\n        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=4, static_k=1024),\n        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=4, static_k=1024),\n        9: SkinnyGemmConfig(9, 32, 2, k_unroll=2, vector_width=4, static_k=1024),\n        12: SkinnyGemmConfig(12, 32, 2, static_k=1024),\n    },\n    # PaddleOCR-VL-1.8 TP=1 attention output projection.\n    (1024, 2048): {\n        1: SkinnyGemmConfig(1, 128, 1, static_k=2048),\n        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2048),\n        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, static_k=2048),\n        6: SkinnyGemmConfig(6, 32, 2, k_unroll=2, static_k=2048),\n        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, static_k=2048),\n    },\n    # PaddleOCR-VL-1.8 / Qwen3-0.6B TP=1 MLP down projection.\n    (1024, 3072): {\n        1: SkinnyGemmConfig(1, 128, 1, static_k=3072),\n        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, static_k=3072),\n        4: SkinnyGemmConfig(4, 128, 2, static_k=3072),\n        6: SkinnyGemmConfig(6, 128, 2, static_k=3072),\n    },\n}\n\nSKINNY_GEMM_PLANS_BY_CAPABILITY[(8, 6)] = SM86_SKINNY_GEMM_PLANS\n_MAX_PLANNED_TOKENS: int = max(\n    m\n    for plans in SKINNY_GEMM_PLANS_BY_CAPABILITY.values()\n    for plan in plans.values()\n    for m in plan\n)\n\n\ndef get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:\n    """Return the token-count plan for an `(N, K)` weight on this device.\n\n    Used at layer selection and warmup time. On SM86, layers skip the skinny\n    GEMM path when CUDA graphs are disabled because only graph capture\n    amortizes SM86 launch overhead.\n    """\n    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(\n        current_platform.get_device_capability()\n    )\n    if plans is None:\n        return None\n    plan = plans.get((n, k))\n    if plan is None:\n        return None\n    if plans is SM86_SKINNY_GEMM_PLANS:\n        from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none\n\n        config = get_current_vllm_config_or_none()\n        # A compiled graph can also run without CUDA graph replay. For\n        # partial decode coverage, keep native linear in the traced graph\n        # instead of paying one custom-op fallback per projection on misses.\n        if config is None:\n            return None\n        compilation = config.compilation_config\n        sizes = compilation.cudagraph_capture_sizes or ()\n        decode_tokens = (\n            config.scheduler_config.max_num_seqs * getattr(config, "uniform_decode_query_len", 1)\n        )\n        if (\n            compilation.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL\n            or max(sizes, default=0) < decode_tokens\n        ):\n            return None\n    return plan if shape_dynamic_skinny_gemm.is_available() else None\n\n\ndef get_skinny_gemm_config(n: int, k: int, m: int) -> SkinnyGemmConfig | None:\n    """Return the execution config for `(M, K) @ (N, K).T`, or None to fall back.\n\n    Short-circuits unplanned token counts before checking CUDA stream capture so\n    prefill and large-batch calls avoid unnecessary stream queries on SM86.\n    """\n    if m > _MAX_PLANNED_TOKENS:\n        return None\n    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(\n        current_platform.get_device_capability()\n    )\n    if plans is None:\n        return None\n    plan = plans.get((n, k))\n    if plan is None:\n        return None\n    config = plan.get(m)\n    if config is None:\n        return None\n    if plans is SM86_SKINNY_GEMM_PLANS and not torch.cuda.is_current_stream_capturing():\n        return None\n    return config if shape_dynamic_skinny_gemm.is_available() else None\n'
+UB='@functools.cache\ndef _skinny_gemm_helpers():\n    # Lazy import avoids a circular import via kernels/linear/__init__.py ->\n    # kernels/linear/int8/cpu.py -> layers/utils.py while caching lookup once.\n    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (\n        row_stride_ok,\n        shape_dynamic_skinny_gemm,\n    )\n    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (\n        get_skinny_gemm_config,\n        get_skinny_gemm_plan,\n    )\n\n    return (\n        get_skinny_gemm_config,\n        get_skinny_gemm_plan,\n        row_stride_ok,\n        shape_dynamic_skinny_gemm,\n    )\n\n\ndef cuda_skinny_unquantized_gemm_impl(\n    x: torch.Tensor, weight: torch.Tensor\n) -> torch.Tensor:\n    get_config, _, row_stride_ok, shape_dynamic_skinny_gemm = _skinny_gemm_helpers()\n    config = get_config(weight.shape[0], weight.shape[1], x.shape[0])\n    if (\n        config is not None\n        and x.dtype == torch.bfloat16\n        and weight.is_cuda\n        and weight.is_contiguous()\n        and row_stride_ok(x, config)\n    ):\n        return shape_dynamic_skinny_gemm(x, weight, config)\n    return torch.nn.functional.linear(x, weight)\n\n\ndef cuda_skinny_unquantized_gemm_fake(\n    x: torch.Tensor, weight: torch.Tensor\n) -> torch.Tensor:\n    return x.new_empty((*x.shape[:-1], weight.shape[0]))\n\n\ndirect_register_custom_op(\n    op_name="cuda_skinny_unquantized_gemm",\n    op_func=cuda_skinny_unquantized_gemm_impl,\n    fake_impl=cuda_skinny_unquantized_gemm_fake,\n)\n_cuda_skinny_unquantized_gemm_op = eager_bypass_custom_op(\n    "cuda_skinny_unquantized_gemm", cuda_skinny_unquantized_gemm_impl\n)\n\n\ndef maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:\n    """Mark `layer` for the skinny GEMM if its weight shape has a plan."""\n    _, get_plan, _, _ = _skinny_gemm_helpers()\n    weight = layer.weight\n    if weight.ndim != 2:\n        return\n\n    if (\n        not envs.VLLM_BATCH_INVARIANT\n        and weight.dtype == torch.bfloat16\n        and getattr(layer, "bias", None) is None\n        and get_plan(*weight.shape) is not None\n    ):\n        layer.use_skinny_gemm = True\n\n\ndef cuda_unquantized_gemm(\n    layer: torch.nn.Module,\n    x: torch.Tensor,\n    weight: torch.Tensor,\n    bias: torch.Tensor | None = None,\n) -> torch.Tensor:\n    # The op picks the config from the token count at runtime, so the choice\n    # stays out of the compiled graph. Outside compilation, bypass the custom\n    # op dispatcher directly.\n    if (\n        bias is None\n        and getattr(layer, "use_skinny_gemm", False)\n        and x.is_cuda\n        and x.dim() == 2\n        and x.dtype == torch.bfloat16\n    ):\n        return _cuda_skinny_unquantized_gemm_op(x, weight)\n    return torch.nn.functional.linear(x, weight, bias)\n\n\n'
+CUTE=(1,2,4,6,8,9,12)
+ROWS={'qkv':CUTE[:5],'o':CUTE[:5],'down':CUTE[:4],'gate_up':CUTE}
+PLANS_MODULE='vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans'
+UTILS_MODULE='vllm.model_executor.layers.utils'
+def overlay(name,src):
+    if name==PLANS_MODULE:
+        start='def get_skinny_gemm_plan('
+        if src.count(start)!=1 or 'SM86_SKINNY_GEMM_PLANS' in src or 'SKINNY_GEMM_PLANS_BY_CAPABILITY:' not in src:
+            raise RuntimeError('Expected stock vLLM 0.36 plans')
+        end=next(x.end_lineno for x in ast.parse(src).body if getattr(x,'name','')=='get_skinny_gemm_plan')
+        return src[:src.index(start)]+'import torch\n'+BLOCK+'\n'+''.join(src.splitlines(True)[end:])
+    start='def cuda_skinny_unquantized_gemm_impl('
+    end='@functools.cache\ndef warmup_rocm'
+    if src.count(start)!=1 or end not in src or 'eager_bypass_custom_op' not in src or '_skinny_gemm_helpers' in src:
+        raise RuntimeError('Unexpected native GEMM dispatcher')
+    return src[:src.index(start)]+UB+src[src.index(end,src.index(start)):]
+
+WIDTH=8193
+GROUPS=['impl_M','full_graph_M','miss_M','dispatch_M']+[s+'_'+k for s in ('capture','direct') for k in SHAPES]
+def check_registration(arm,mode,plans):
+    if arm not in ('A','B') or mode not in ('graph','eager','miss'):
+        raise ValueError((arm,mode))
+    registered=plans.SKINNY_GEMM_PLANS_BY_CAPABILITY.get((8,6),{})
+    if arm=='B':
+        if not registered or registered is not getattr(plans,'SM86_SKINNY_GEMM_PLANS',None):
+            raise RuntimeError('SM86 overlay was not loaded before model initialization')
+        if any(set(registered.get(shape,{}))!=set(ROWS[role]) for role,shape in SHAPES.items()):
+            raise RuntimeError('Unexpected projection shapes or row counts')
+    elif any(shape in registered for shape in SHAPES.values()):
+        raise RuntimeError('Existing SM86 plan overlaps baseline')
+    return arm=='B' and mode=='graph'
+
+def patch(mod):
+    import torch
+    from vllm.model_executor.layers.utils import cuda_unquantized_gemm
+    from vllm.model_executor.kernels.linear.cute_dsl import skinny_gemm_plans as plans
+    from vllm.model_executor.kernels.linear.cute_dsl import skinny_gemm as cu
+    folder=Path(os.environ['PD_DIR'])
+    arm=os.environ['PD_ARM']
+    roles={v:k for k,v in SHAPES.items()}
+    active=check_registration(arm,os.environ['PD_MODE'],plans)
+    with (folder/'counts-{}.bin'.format(os.getpid())).open('w+b') as f:
+        f.truncate(8*WIDTH*len(GROUPS))
+        counts=memoryview(mmap.mmap(f.fileno(),0)).cast('Q')
+
+    def hit(group,m):
+        if 0<m<WIDTH: counts[GROUPS.index(group)*WIDTH+m]+=1
+    typ=type(cu.shape_dynamic_skinny_gemm)
+    orig_call=typ.__call__
+    @functools.wraps(orig_call)
+    def counted(self,a,b,*args,**kw):
+        y=orig_call(self,a,b,*args,**kw)
+        role=roles.get(tuple(b.shape))
+        if role: hit(('capture_' if torch.cuda.is_current_stream_capturing() else 'direct_')+role,int(a.shape[0]))
+        return y
+    typ.__call__=counted
+    cls=mod.GPUModelRunner
+    orig=cls.load_model
+    @functools.wraps(orig)
+    def load(self,*args,**kwargs):
+        if torch.cuda.get_device_capability()!=(8,6): raise RuntimeError('Expected SM86')
+        result=orig(self,*args,**kwargs)
+        seen=collections.Counter()
+        samples={}
+        for name,layer in self.get_model().named_modules():
+            w=getattr(layer,'weight',None)
+            if w is None or tuple(w.shape) not in roles or 'visual' in name: continue
+            role=roles[tuple(w.shape)]
+            if not name.endswith('.'+role+'_proj') or '.layers.' not in name: continue
+            if (getattr(layer.quant_method,'_gemm_impl',None) is not cuda_unquantized_gemm or
+                bool(getattr(layer,'use_skinny_gemm',False))!=active or getattr(layer,'bias',None) is not None or
+                not w.is_contiguous() or w.dtype!=torch.bfloat16):
+                raise RuntimeError('Unexpected native path or unavailable CuTe DSL '+name)
+            seen[role]+=1
+            samples[role]=(layer,w)
+        if any(seen[k]!=18 for k in SHAPES): raise RuntimeError(str(seen))
+        checks={}
+        with torch.inference_mode(),torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            for role,(layer,w) in samples.items():
+                for m in [*CUTE,16,32]:
+                    x=torch.randn((m,w.shape[1]),dtype=w.dtype,device=w.device)
+                    base=torch.nn.functional.linear(x,w)
+                    idx=GROUPS.index('direct_'+role)*WIDTH+m
+                    before=counts[idx]
+                    y=cuda_unquantized_gemm(layer,x,w)
+                    if counts[idx]!=before or not torch.equal(y,base): raise RuntimeError(('dispatch',role,m))
+                    err=y.float()-base.float()
+                    rel=(err.norm()/base.float().norm().clamp_min(1e-8)).item()
+                    if not rel<.01: raise ValueError((role,m,rel))
+                    checks[role+str(m)]=[rel,err.abs().max().item()]
+        for idx in range(len(counts)): counts[idx]=0
+        save(folder/'installed.json',dict(active=active,counts=seen,checks=checks,arm=arm,device=torch.cuda.get_device_name(),
+            plans_sha=sha(plans.__file__),kernel_sha=sha(cu.__file__)))
+        return result
+    cls.load_model=load
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self,fullname,path=None,target=None):
+        if fullname in (UTILS_MODULE,PLANS_MODULE) and os.environ['PD_ARM']=='B':
+            spec=importlib.machinery.PathFinder.find_spec(fullname,path)
+            source=overlay(fullname,spec.loader.get_source(fullname))
+            code=compile(source,spec.origin,'exec')
+            spec.loader.exec_module=lambda module:exec(code,module.__dict__)
+            return spec
+        if fullname!='vllm.v1.worker.gpu.model_runner': return None
+        spec=importlib.machinery.PathFinder.find_spec(fullname,path)
+        orig=spec.loader.exec_module
+        def run(mod):
+            orig(mod)
+            patch(mod)
+        spec.loader.exec_module=run
+        return spec
+def install(): sys.meta_path.insert(0,Finder())
+
+def snapshot(folder):
+    out=collections.Counter()
+    for f in folder.glob('counts-*.bin'):
+        for i,n in enumerate(memoryview(f.read_bytes()).cast('Q')):
+            if n: out[GROUPS[i//WIDTH]+'/'+str(i%WIDTH)]+=n
+    return out
+def flags(args, arm, port):
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        str(args.model_dir.resolve()),
+        "--served-model-name",
+        MODEL,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        str(args.memory),
+        "--no-enable-prefix-caching",
+        "--mm-processor-cache-gb",
+        "0",
+        "--max-num-batched-tokens",
+        "8192",
+        "--max-num-seqs",
+        "32",
+        "--async-scheduling",
+    ]
+    if arm=='eager': cmd.append('--enforce-eager')
+    if arm in ('graph','miss'):
+        sizes=[1,2,4] if arm=='miss' else [1,2,4,6,8,9,12,16,24,32]
+        cmd+=['--compilation-config',json.dumps(dict(cudagraph_mode='FULL_DECODE_ONLY',
+            cudagraph_capture_sizes=sizes,max_cudagraph_capture_size=max(sizes)))]
+    return cmd
+
+
+def wait_gpu(args,folder):
+    # Separate process so the benchmark client never retains a CUDA context.
+    probe = """
+import sys,time,torch
+minimum=float(sys.argv[1])
+end=time.monotonic()+300
+stable=[]
+while True:
+    free,total=torch.cuda.mem_get_info(0)
+    print(time.time(),free,total,flush=True)
+    stable=(stable+[free])[-6:] if free>=total*minimum else []
+    if len(stable)==6 and max(stable)-min(stable)<=128*1024**2:
+        break
+    if time.monotonic()>end:
+        sys.exit(f'GPU memory not stable or insufficient: {free/2**30:.2f}/{total/2**30:.2f} GiB')
+    time.sleep(2)
+"""
+    print('Waiting for stable GPU memory:',folder.name,flush=True)
+    with (folder/'gpu-before.log').open('a') as f:
+        subprocess.run([sys.executable,'-c',probe,str(args.memory)],stdout=f,check=True,timeout=360)
+    time.sleep(3)
+
+@contextlib.contextmanager
+def service(args, folder, arm, diag):
+    env = dict(os.environ)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if diag:
+        hook = folder / "hooks"
+        hook.mkdir()
+
+        shutil.copyfile(__file__, hook / "pd_service.py")
+        (hook / "sitecustomize.py").write_text(
+            "import pd_service\npd_service.install()\n"
+        )
+        env.update(
+            PD_DIR=str(folder), PD_MODE=arm,
+            PD_ARM=folder.name.split('-')[-1], VLLM_DISABLE_COMPILE_CACHE="1",
+            PYTHONPATH=str(hook) + os.pathsep + env.get("PYTHONPATH", ""),
+        )
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    cmd = flags(args, arm, port)
+    save(folder / "command.json", cmd)
+    for attempt in range(3):
+        wait_gpu(args,folder)
+        print("Starting", folder.name, "log", folder / "server.log", flush=True)
+        with (folder / "server.log").open("w") as log:
+            p = subprocess.Popen(
+                cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
+            )
+            ready=False
+            try:
+                end = time.monotonic() + args.startup_timeout
+                while True:
+                    if p.poll() is not None or time.monotonic() > end:
+                        raise RuntimeError(
+                            f"Server exit={p.poll()} or startup timeout. Inspect {folder / 'server.log'}"
+                        )
+                    try:
+                        with urllib.request.urlopen(url + "/health", timeout=3) as r:
+                            if r.status == 200:
+                                break
+                    except OSError:
+                        time.sleep(1)
+                ready=True
+                yield url
+                return
+            except RuntimeError:
+                if ready or attempt==2 or 'Error in memory profiling' not in (folder/'server.log').read_text(errors='replace'):
+                    raise
+                print('GPU memory changed during initialization, retrying',folder.name,flush=True)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                time.sleep(2)
+        (folder/'server.log').rename(folder/f'server-retry-{attempt+1}.log')
+        time.sleep(12)
+
+
+
+import shlex
+BUCKETS='{"(512, 512, 1)":0.5,"(768, 1024, 1)":0.5}'
+METRICS=['output_throughput','request_throughput','total_token_throughput']+[
+    f'{p}_{m}_ms' for p in ('mean','p50','p95','p99') for m in ('ttft','tpot','itl','e2el')]
+def command(a,url,folder,tag,c,n,seed):
+    return [sys.executable,'-m','vllm.entrypoints.cli.main','bench','serve',
+        '--backend','openai-chat','--base-url',url,'--endpoint','/v1/chat/completions',
+        '--model',str(a.model_dir.resolve()),'--served-model-name',MODEL,
+        '--tokenizer',str(a.model_dir.resolve()),'--dataset-name','random-mm',
+        '--random-input-len','32','--random-output-len',str(n),'--random-range-ratio','0',
+        '--random-mm-base-items-per-request','1','--random-mm-num-mm-items-range-ratio','0',
+        '--random-mm-limit-mm-per-prompt','{"image":1,"video":0}',
+        '--random-mm-bucket-config',BUCKETS,
+        '--seed',str(seed),'--num-prompts',str(a.requests),'--num-warmups',str(a.warmups),
+        '--max-concurrency',str(c),'--request-rate','inf','--temperature','0',
+        '--ignore-eos','--extra-body',json.dumps({'min_tokens':n}),
+        '--percentile-metrics','ttft,tpot,itl,e2el','--metric-percentiles','50,95,99',
+        '--disable-tqdm','--save-result','--save-detailed','--result-dir',str(folder),
+        '--result-filename',tag+'.json']
+
+def parse(raw,a,n):
+    if raw['completed']!=a.requests or raw.get('failed',0)!=0:
+        raise RuntimeError('Incomplete official benchmark; inspect bench log')
+    if raw['total_output_tokens']!=a.requests*n or any(v!=n for v in raw.get('output_lens',[])):
+        raise RuntimeError(f"Output length mismatch {raw['total_output_tokens']} vs {a.requests*n}; check official JSON")
+    if not all(k in raw and math.isfinite(raw[k]) for k in ('output_throughput','request_throughput','p95_ttft_ms','p95_tpot_ms','p95_e2el_ms')):
+        raise RuntimeError('Missing official metrics; inspect result JSON')
+    result={k:raw[k] for k in METRICS+['completed','failed','duration','total_output_tokens','total_input_tokens'] if k in raw}
+    result['input_lens_sha']=hashlib.sha256(json.dumps(sorted(raw['input_lens'])).encode()).hexdigest() if raw.get('input_lens') else None
+    return result
+
+def benchmark(a,url,folder,tag,c,n,seed):
+    cmd=command(a,url,folder,tag,c,n,seed)
+    (folder/(tag+'.sh')).write_text(shlex.join(cmd)+'\n',encoding='utf8')
+    log=folder/(tag+'.log')
+    env=dict(os.environ)
+    env['CUDA_VISIBLE_DEVICES']=''
+    print(folder.name,tag,'log:',log,flush=True)
+    with log.open('w') as f:
+        r=subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=a.timeout)
+    if r.returncode:
+        raise RuntimeError(f'Official bench exit {r.returncode}: {log}\n'+log.read_text(errors='replace')[-1600:])
+    obj=json.loads((folder/(tag+'.json')).read_text(encoding='utf8'))
+    res=parse(obj,a,n)
+    res.update(seed=seed,concurrency=c,output_len=n)
+    print('tok/s',round(res['output_throughput'],2),'TTFT P95 ms',round(res['p95_ttft_ms'],2),flush=True)
+    return res
+
+def pair(info):
+    groups={}
+    for tag,a in info['runs'].get('A',{}).get('cells',{}).items():
+        b=info['runs'].get('B',{}).get('cells',{}).get(tag)
+        if b is None: continue
+        for k in ('seed','concurrency','output_len','total_output_tokens','total_input_tokens','input_lens_sha'):
+            if a.get(k)!=b.get(k): raise ValueError(f'{tag}: differing {k}, check raw JSON')
+        changes={k:round((b[k]/a[k]-1)*100,4) for k in METRICS if k in b and a.get(k)}
+        groups.setdefault(tag.rsplit('-r',1)[0],[]).append(dict(tag=tag,A=a['output_throughput'],B=b['output_throughput'],change_pct=changes))
+    info['paired']={k:dict(rounds=rows,median_pct={m:round(statistics.median(v['change_pct'][m] for v in rows),4)
+        for m in METRICS if all(m in v['change_pct'] for v in rows)}) for k,rows in groups.items()}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--model-dir',type=Path,default=Path('/data/models/PaddleOCR-VL-1.8'))
+    ap.add_argument('--out',type=Path,default=Path('pr-evidence')/time.strftime('sm86-bench-%Y%m%d-%H%M%S'))
+    ap.add_argument('--requests',type=int,default=32)
+    ap.add_argument('--warmups',type=int,default=8)
+    ap.add_argument('--lengths',type=int,nargs='+',default=[128,512,1024])
+    ap.add_argument('--concurrency',type=int,nargs='+',default=[8])
+    ap.add_argument('--rounds',type=int,default=2)
+    ap.add_argument('--seed',type=int,default=42)
+    ap.add_argument('--memory',type=float,default=.85)
+    ap.add_argument('--startup-timeout',type=int,default=1800)
+    ap.add_argument('--timeout',type=int,default=1800)
+    ap.add_argument('--reverse',action='store_true')
+    ap.add_argument('--check',action='store_true')
+    a=ap.parse_args()
+    if a.check:
+        ast.parse(UB);ast.parse(BLOCK)
+        x=parse(dict(completed=a.requests,failed=0,output_throughput=100,request_throughput=1,
+          total_output_tokens=a.requests*128,p95_ttft_ms=12,p95_e2el_ms=20,p95_tpot_ms=3,seed=42),a,128)
+        x.update(seed=42,concurrency=8,output_len=128)
+        info={'runs':{k:{'cells':{'c8-t128-r1':dict(x,output_throughput=v)}} for k,v in [('A',100),('B',103)]}}
+        pair(info)
+        assert info['paired']['c8-t128']['median_pct']['output_throughput']==3
+        print('PASS patch syntax, official command construction and result pairing (no GPU)')
+        print(shlex.join(command(a,'http://127.0.0.1:8000',a.out,'sample',8,128,42)))
+        return
+    if not 0<a.memory<1 or not 1<=min(a.concurrency)<=max(a.concurrency)<=min(32,a.requests) or a.rounds<1 or a.warmups<0 or min(a.lengths)<2 or any(len(x)!=len(set(x)) for x in [a.lengths,a.concurrency]):
+        ap.error('Invalid settings, require distinct sizes and 1 <= concurrency <= min(32,requests)')
+    os.environ.update(NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
+    version=importlib.metadata.version('vllm')
+    if not version.startswith('0.36.') or not (a.model_dir/'config.json').is_file(): ap.error('Need vLLM 0.36.x and local weights')
+    a.out=a.out.resolve()
+    a.out.mkdir(parents=True,exist_ok=False)
+    out=a.out/'paste-summary.txt'
+    (a.out/'sm86.patch').write_bytes(PATCH.encode())
+    info=dict(complete=False,argv=sys.argv,script=sha(__file__),vllm=version,torch=importlib.metadata.version('torch'),
+        patch=sha(a.out/'sm86.patch'),base=BASE_SHA,model=sha(a.model_dir/'config.json'),runs={},paired={},errors={},
+        note='Official bench serve, random-mm, 1 random image, two equiprobable buckets. Fixed lengths, not OCR accuracy. Changes B/A-1: higher throughput and lower latency are better. One server per arm. No per-op timing.',sources={})
+    root=Path(importlib.util.find_spec('vllm').origin).parent
+    for mod in [PLANS_MODULE,UTILS_MODULE]:
+        file=root.joinpath(*mod.split('.')[1:]).with_suffix('.py')
+        src=overlay(mod,file.read_text(encoding='utf8'))
+        compile(src,str(file),'exec')
+        info['sources'][mod]=[sha(file),hashlib.sha256(src.encode()).hexdigest()]
+    save(out,info)
+    jobs=list(itertools.product(a.concurrency,a.lengths))
+    try:
+        for arm in ('BA' if a.reverse else 'AB'):
+            folder=a.out/('graph-'+arm)
+            folder.mkdir()
+            item=info['runs'][arm]=dict(cells={})
+            with service(a,folder,'graph',True) as url:
+                item['server']=json.loads((folder/'command.json').read_text())
+                item['installed']=json.loads((folder/'installed.json').read_text())
+                snap=snapshot(folder)
+                cap=item['capture']={k:v for k,v in snap.items() if k.startswith('capture_')}
+                if item['installed']['active']!=(arm=='B') or bool(cap)!=(arm=='B'):
+                    raise RuntimeError('Unexpected SM86 capture, check server.log')
+                save(out,info)
+                for i in range(a.rounds):
+                    for c,n in (jobs[::-1] if i%2 else jobs):
+                        tag=f'c{c}-t{n}-r{i+1}'
+                        item['cells'][tag]=benchmark(a,url,folder,tag,c,n,a.seed+i)
+                        pair(info)
+                        save(out,info)
+                if any(k.startswith('direct_') for k in snapshot(folder)):
+                    raise RuntimeError('Unexpected CuTe outside capture')
+        info['complete']=len(info['paired'])==len(jobs) and all(len(z['rounds'])==a.rounds for z in info['paired'].values())
+        for k,z in info['paired'].items(): print(k,'output tok/s B vs A',z['median_pct']['output_throughput'],'%')
+    except Exception:
+        info['errors']['failure']=traceback.format_exc()[-2000:]
+        raise
+    finally:
+        save(out,info)
+        print(out)
+if __name__=='__main__': main()
